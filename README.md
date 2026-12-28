@@ -35,7 +35,14 @@ npm install
 | `OPENROUTER_SYSTEM` | OpenRouter 시스템 프롬프트 | 한국어 코딩 어시스턴트 |
 | `OPENROUTER_TIMEOUT` | OpenRouter 1회 호출 제한(초) | `300` |
 | `CLAUDE_MODEL` | Claude 모델 ID | `sonnet` |
+| `CLAUDE_CHAT_EFFORT` | Claude reasoning effort (`CLAUDE_EFFORT` 는 Claude Code 가 자식 프로세스에 넣는 변수라 쓰지 않는다) | 모델 기본값 |
+| `CLAUDE_CHAT_CWD` | `claude-live-chat.js`에서 에이전트가 파일을 읽고 명령을 실행할 디렉터리 | 스크립트 폴더 |
+| `CLAUDE_PERMISSION_MODE` | Claude 권한 모드 (`dontAsk`/`acceptEdits`/`plan`/…) | `dontAsk` |
 | `CODEX_MODEL` | Codex 모델 ID | CLI 기본값 |
+| `CODEX_EFFORT` | Codex reasoning effort | 모델 기본값 |
+| `CODEX_CHAT_CWD` | `codex-live-chat.js`에서 에이전트가 파일을 읽고 명령을 실행할 디렉터리 | 스크립트 폴더 |
+| `CODEX_SANDBOX` | Codex 샌드박스 (`read-only`/`workspace-write`/`danger-full-access`) | `read-only` |
+| `CLAUDE_TIMEOUT`, `CODEX_TIMEOUT` | 한 턴 제한 시간(초) | `600` |
 | `AGY_MODEL` | agy 모델 ID (`agy models` 목록) | CLI 기본값 |
 | `AGY_EFFORT` | agy reasoning effort (`low`/`medium`/`high`) | 모델 기본값 |
 | `AGY_CHAT_CWD` | `agy-live-chat.js`에서 에이전트가 파일을 읽고 명령을 실행할 디렉터리 | 스크립트 폴더 |
@@ -83,10 +90,8 @@ export OPENROUTER_API_KEY=sk-or-v1-...
 ## 라이브 챗 — 대화형 단일 에이전트
 
 ```bash
-node claude-live-chat.js          # 이전 세션 이어서
-node claude-live-chat.js --new    # 새 세션으로 시작
-
-node codex-live-chat.js  [--new]
+node claude-live-chat.js [--new] [--cwd <디렉터리>] [--effort <level>] [--permission-mode <mode>]
+node codex-live-chat.js  [--new] [--cwd <디렉터리>] [--effort <level>] [--sandbox <mode>]
 node cursor-live-chat.js [--new] [--cwd <디렉터리>]
 node openrouter-live-chat.js [--new] [--cwd <디렉터리>] [--effort <low|high|max>]
 node agy-live-chat.js        [--new] [--cwd <디렉터리>] [--effort <low|medium|high>] [--yolo]
@@ -101,7 +106,7 @@ node opencode-live-chat.js   [--new] [--cwd <디렉터리>] [--model <provider/m
 | `/exit`, `/quit`, `종료` | 종료 (다음 실행 시 이어서 대화 가능) |
 | `Ctrl+C` | 진행 중인 호출을 끊고 종료 — 세션은 보존 |
 
-OpenRouter 러너에는 모델·effort·첨부를 다루는 명령이 더 있다(`/help`로 확인). `Ctrl+C`도 호출 중이면 그 호출만 끊고 프롬프트로 돌아온다.
+Claude·Codex·OpenRouter·agy 러너에는 모델·effort·첨부를 다루는 명령이 더 있다(`/help`로 확인). 이 러너들은 `Ctrl+C`도 호출 중이면 그 호출만 끊고 프롬프트로 돌아온다.
 
 각 러너가 만드는 파일:
 
@@ -115,6 +120,40 @@ OpenRouter 러너에는 모델·effort·첨부를 다루는 명령이 더 있다
 | `opencode-live-chat.js` | `.opencode-session.json` | `opencode-live-chat.md` |
 
 `cursor-live-chat.js`의 `--cwd`는 **에이전트의 작업 디렉터리**만 바꾼다. 세션 상태와 로그는 항상 스크립트 폴더에 모인다. 모델은 `composer-2.5` 고정.
+
+### claude-live-chat.js · codex-live-chat.js — 프로세스 하나로 대화 전체
+
+두 러너 모두 agy 러너와 같은 구조다. CLI 를 **한 번만 띄워 두고** 턴을 계속 흘려보내므로 기동 비용이 1회뿐이고, 프롬프트가 argv 가 아니라 stdin 으로 들어가 Windows 명령줄 길이 제한을 받지 않으며, 응답이 글자 단위로 스트리밍된다.
+
+| | 프로세스 | 프로토콜 | 이어붙이기 |
+|---|---|---|---|
+| Claude (`claude-client.js`) | `claude -p --input-format stream-json --output-format stream-json` | stdin NDJSON | `--resume <id>` |
+| Codex (`codex-client.js`) | `codex app-server` | stdio JSON-RPC | `thread/resume` |
+
+대화 루프·옵션 파싱·세션 상태·로그·슬래시 명령은 `live-chat-core.js` 하나를 함께 쓰고, 러너 파일은 설정(어댑터)만 넘긴다.
+
+```bash
+node claude-live-chat.js --new --cwd D:\git\my-repo
+node claude-live-chat.js --raw --prompt "질문" > answer.md            # stdout은 응답만
+node claude-live-chat.js --cwd D:\git\my-repo --prompt-file prompts/task.md --permission-mode acceptEdits
+node codex-live-chat.js  --new --cwd D:\git\my-repo                    # 기본은 읽기 전용
+node codex-live-chat.js  --cwd D:\git\my-repo --prompt-file prompts/task.md --sandbox workspace-write
+```
+
+| 입력 | 동작 |
+|---|---|
+| `/model [id]` · `/effort [level\|off]` | 모델 · reasoning effort 확인 / 변경 (대화 맥락 유지) |
+| `/mode [permission mode]` | (Claude) 권한 모드 확인 / 변경 |
+| `/sandbox [mode]` | (Codex) 샌드박스 확인 / 변경 |
+| `/file [path]` | 다음 메시지에 파일 내용 첨부 |
+| `/info` · `/usage` | 세션 ID·모델·턴 수 / 누적 토큰 |
+| `/steps` · `/stream` | 도구 실행 로그 · 스트리밍 토글 |
+
+- **권한**: Claude 는 기본 `dontAsk`라 승인이 필요한 도구(Edit/Write/Bash)가 거부된다. Codex 는 승인 요청을 받지 않고(`approvalPolicy=never`) 샌드박스가 허용하는 범위에서만 실행한다. 파일을 고치게 하려면 각각 `--permission-mode acceptEdits`, `--sandbox workspace-write`.
+- **`--prompt-file`**: 본문을 그대로 보낸다. Claude 러너만 구현 위임용 머리말("커밋하지 마라. 끝나면 변경 요약과 테스트 결과를 보고하라")을 앞에 붙인다.
+- **중단**: `Ctrl+C`는 Claude 에서는 프로세스를 내렸다가 다음 입력 때 같은 세션으로 다시 붙고, Codex 에서는 프로세스를 살려 둔 채 `turn/interrupt`만 보낸다.
+- **없는 세션**: 저장된 세션 ID 를 찾지 못하면 경고를 내고 새 세션으로 시작한다.
+- **Codex 주의**: `app-server`는 experimental 이고(codex-cli 0.180.0 기준으로 작성), `codex exec`의 `--ignore-user-config`·`--ignore-rules`에 해당하는 옵션이 없어 사용자 `config.toml`(MCP 서버 포함)이 그대로 로드된다. 예전 러너로 만든 세션도 그대로 이어진다.
 
 ### openrouter-live-chat.js — OpenRouter (기본 `stealth/ox-alpha`)
 
@@ -154,7 +193,7 @@ node openrouter-live-chat.js --raw --prompt "..." > answer.md   # stdout은 응�
 
 `--raw`는 응답 본문만 stdout으로 보내고 안내·도구 로그·토큰 사용량은 stderr로 보낸다. 파이프로 파일에 뽑을 때 쓴다.
 
-`--prompt-file`은 Claude 러너와 달리 **파일 본문을 그대로 메시지에 담아 보낸다**(OpenRouter에는 파일을 읽을 도구가 없다). 호출이 실패하면 종료코드 1.
+`--prompt-file`은 **파일 본문을 그대로 메시지에 담아 보낸다**. 호출이 실패하면 종료코드 1.
 
 대화 중 쓰는 추가 명령:
 
@@ -175,7 +214,7 @@ node openrouter-live-chat.js --raw --prompt "..." > answer.md   # stdout은 응�
 
 ### agy-live-chat.js — Antigravity CLI(agy)
 
-`agy`를 **print 모드로 한 번만 띄워 두고** 대화 전체를 그 프로세스로 흘려보낸다. `--input-format stream-json --output-format stream-json` 조합에서 agy는 stdin으로 NDJSON 한 줄(`{"event":"user","message":{...}}`)을 받을 때마다 한 턴을 실행하고, stdin이 닫힐 때까지 살아 있다. 그래서 턴마다 프로세스를 새로 띄우는 Codex 러너와 달리 기동 비용이 1회뿐이고, 프롬프트가 argv가 아니라 stdin으로 들어가 Windows 명령줄 길이 제한도 받지 않는다.
+`agy`를 **print 모드로 한 번만 띄워 두고** 대화 전체를 그 프로세스로 흘려보낸다. `--input-format stream-json --output-format stream-json` 조합에서 agy는 stdin으로 NDJSON 한 줄(`{"event":"user","message":{...}}`)을 받을 때마다 한 턴을 실행하고, stdin이 닫힐 때까지 살아 있다. 그래서 턴마다 프로세스를 새로 띄우는 방식과 달리 기동 비용이 1회뿐이고, 프롬프트가 argv가 아니라 stdin으로 들어가 Windows 명령줄 길이 제한도 받지 않는다.
 
 세션은 agy의 대화 ID다. `.agy-session.json`에 ID만 저장하고, 프로세스가 죽거나 모델·effort를 바꿀 때만 `--conversation <id>`로 다시 이어붙인다(대화 맥락은 유지된다).
 
@@ -272,8 +311,8 @@ node agy-chat.js --model gemini-3.5-flash-low --effort low --no-stream
 ## 주의
 
 - API 키는 코드에 넣지 않고 `.env` 또는 환경변수로만 읽는다. 경로도 인자나 환경변수로 받는다
-- `claude-live-chat.js`는 Claude CLI를 `--permission-mode dontAsk --safe-mode`로 실행한다. 승인 프롬프트 없이 진행되므로 작업 디렉터리를 확인하고 쓸 것
-- Windows에서 검증했다. `trio-chat.js`는 `PATH`/`PATHEXT`를 직접 순회해 CLI를 찾고(`claude`=`.exe`, `codex`=`.cmd` 등 확장자가 제각각이라 필요), `codex-live-chat.js`는 `%APPDATA%\npm`에 설치된 Codex를 Node로 직접 실행한다
+- `claude-live-chat.js`는 Claude CLI를 `--permission-mode dontAsk --safe-mode`로 실행한다(권한 모드는 `--permission-mode`로 변경). 승인 프롬프트 없이 진행되므로 작업 디렉터리를 확인하고 쓸 것
+- Windows에서 검증했다. `trio-chat.js`는 `PATH`/`PATHEXT`를 직접 순회해 CLI를 찾고(`claude`=`.exe`, `codex`=`.cmd` 등 확장자가 제각각이라 필요), `codex-client.js`는 `%APPDATA%\npm`에 설치된 Codex를 Node로 직접 실행한다
 - Cursor 로컬 에이전트의 샌드박싱을 지원하지 않는 환경이 있다. 이 경우 `Agent.create` 시점에는 성공하고 첫 `send()`에서 실패로 드러나므로, 러너들은 `sandboxOptions` 없이 에이전트를 만든다
 
 ## 라이선스

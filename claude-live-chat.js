@@ -1,369 +1,100 @@
 'use strict';
 
-const fs = require('fs');
+/**
+ * claude-live-chat.js — Claude Code CLI 라이브 챗
+ *
+ * 프로세스 하나를 띄워 두고 stdin NDJSON 으로 턴을 계속 보낸다(claude-client.js 참고).
+ * 프로세스가 죽거나 모델·effort·권한 모드를 바꿀 때만 `--resume <id>` 로 다시 이어붙인다.
+ * 대화 루프·옵션·로그는 live-chat-core.js 가 맡는다.
+ *
+ * 세션 상태는 .claude-session.json, 대화 로그는 claude-live-chat.md (둘 다 이 스크립트 폴더).
+ *
+ * 사용법:
+ *   node claude-live-chat.js
+ *   node claude-live-chat.js --new --cwd D:\git\my-repo
+ *   node claude-live-chat.js --raw --prompt "질문" > answer.md
+ *   node claude-live-chat.js --cwd D:\git\my-repo --prompt-file prompts/task.md --permission-mode acceptEdits
+ */
+
 const path = require('path');
-const readline = require('readline');
-const { spawn, spawnSync } = require('child_process');
+const { main } = require('./live-chat-core');
+const { ClaudeSession, checkClaudeCli } = require('./claude-client');
 
-const CLAUDE_MODEL_ID = String(process.env.CLAUDE_MODEL || 'sonnet').trim();
-// dontAsk 는 Edit/Write 를 자동 거부하는 경우가 많다. 구현 위임(--prompt-file)은 acceptEdits 기본.
-const CLAUDE_PERMISSION_MODE = String(
-  process.env.CLAUDE_PERMISSION_MODE || 'dontAsk',
-).trim();
-const STATE_PATH = path.join(__dirname, '.claude-session.json');
-const LOG_PATH = path.join(__dirname, 'claude-live-chat.md');
-const EXIT_COMMANDS = new Set(['/exit', '/quit', '종료']);
-const NEW_SESSION_COMMAND = '/new';
+const PERMISSION_MODES = new Set(['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']);
 
-// 에이전트 작업 디렉터리. --cwd <path> 또는 CLAUDE_CHAT_CWD.
-// 세션 상태와 로그는 항상 __dirname 에 둔다.
-function resolveAgentCwd() {
-  const flagIndex = process.argv.indexOf('--cwd');
-  const fromFlag = flagIndex >= 0 ? process.argv[flagIndex + 1] : null;
-  const raw = fromFlag || process.env.CLAUDE_CHAT_CWD || __dirname;
-  return path.resolve(raw);
-}
-
-function resolvePromptFile() {
-  const flagIndex = process.argv.indexOf('--prompt-file');
-  if (flagIndex < 0) return null;
-  const raw = process.argv[flagIndex + 1];
-  if (!raw) throw new Error('--prompt-file 뒤에 경로가 필요합니다.');
-  return path.resolve(raw);
-}
-
-const AGENT_CWD = resolveAgentCwd();
-
-function loadState() {
-  try {
-    const state = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
-    if (!state || typeof state !== 'object') return null;
-    return {
-      sessionId: typeof state.sessionId === 'string' ? state.sessionId : null,
-      turnCount: Number.isInteger(state.turnCount) ? state.turnCount : 0,
-    };
-  } catch {
-    return null;
+function assertPermissionMode(mode) {
+  if (!PERMISSION_MODES.has(mode)) {
+    throw new Error(`permission mode 는 ${[...PERMISSION_MODES].join(' | ')} 중 하나여야 합니다.`);
   }
 }
 
-function saveState(state) {
-  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
-}
+main({
+  name: 'Claude',
+  key: 'claude',
+  envPrefix: 'CLAUDE',
+  // CLAUDE_EFFORT 는 Claude Code 가 자식 프로세스에 직접 넣는 변수라 겹치지 않게 다른 이름을 쓴다.
+  envNames: { EFFORT: 'CLAUDE_CHAT_EFFORT' },
+  runner: __filename,
+  statePath: path.join(__dirname, '.claude-session.json'),
+  logPath: path.join(__dirname, 'claude-live-chat.md'),
 
-function appendLog(text) {
-  fs.appendFileSync(LOG_PATH, text, 'utf8');
-}
+  defaults: () => ({
+    model: 'sonnet',
+    extra: {
+      // dontAsk 는 Edit/Write 를 자동 거부하는 경우가 많다. 구현 위임에는 acceptEdits 를 쓴다.
+      permissionMode: String(process.env.CLAUDE_PERMISSION_MODE || 'dontAsk').trim(),
+    },
+  }),
 
-function appendDivider(title) {
-  const stamp = new Date().toLocaleString('ko-KR');
-  appendLog(`\n---\n\n## ${title} (${stamp})\n\n`);
-}
+  options: {
+    '--permission-mode': { value: true, apply: (opts, value) => { opts.permissionMode = value.trim(); } },
+  },
+  helpOptions: [
+    '  --permission-mode <mode>  default | acceptEdits | plan | dontAsk | bypassPermissions',
+    '                         (기본 CLAUDE_PERMISSION_MODE, 없으면 dontAsk)',
+  ],
+  helpNotes: [
+    '환경변수: CLAUDE_BIN(claude 실행 파일 경로), CLAUDE_MODEL, CLAUDE_CHAT_EFFORT,',
+    '          CLAUDE_CHAT_CWD, CLAUDE_PERMISSION_MODE, CLAUDE_TIMEOUT(초)',
+    '',
+    '권한 안내: dontAsk 에서는 승인이 필요한 도구(Edit/Write/Bash 등)가 거부된다.',
+    '          파일을 고치게 하려면 --permission-mode acceptEdits.',
+  ],
+  slashHelp: [
+    '  /mode [permission mode]  권한 모드 확인 / 변경 (프로세스 재기동, 대화 맥락 유지)',
+  ],
 
-function appendTurn(turnNo, role, text) {
-  const label = role === 'user' ? '**나**' : '**Claude**';
-  const time = new Date().toLocaleTimeString('ko-KR');
-  const quoted = String(text).split('\n').join('\n> ');
-  appendLog(`### 턴 ${turnNo} — ${label} (${time})\n\n> ${quoted}\n\n`);
-}
+  validate: opts => assertPermissionMode(opts.permissionMode),
+  check: () => checkClaudeCli(),
+  describe: opts => `권한 모드 ${opts.permissionMode}`,
 
-function ensureLogFile() {
-  if (!fs.existsSync(LOG_PATH)) {
-    appendLog(`# Claude 라이브 챗 기록\n\n- 모델: ${CLAUDE_MODEL_ID}\n`);
-  }
-}
+  createSession: (opts, state, onWarning) => new ClaudeSession({
+    cwd: opts.cwd,
+    model: opts.model,
+    effort: opts.effort,
+    permissionMode: opts.permissionMode,
+    addDirs: opts.addDirs,
+    timeoutSec: opts.timeoutSec,
+    sessionId: state.sessionId,
+    onWarning,
+  }),
 
-function checkClaudeCli() {
-  const versionCheck = spawnSync('claude', ['--version'], {
-    encoding: 'utf8',
-    windowsHide: true,
-  });
-  if (versionCheck.error) {
-    throw new Error(`Claude CLI를 실행할 수 없습니다: ${versionCheck.error.message}`);
-  }
-  if (versionCheck.status !== 0) {
-    throw new Error(`Claude CLI 확인 실패: ${String(versionCheck.stderr || '').trim()}`);
-  }
+  // 구현 위임용 머리말. 예전 러너가 --prompt-file 에 붙이던 지시를 그대로 유지한다.
+  // (본문은 이제 argv 가 아니라 stdin 으로 가므로 파일을 다시 읽게 할 필요가 없다.)
+  wrapPromptFile: (body, file) => '다음 지시대로 현재 작업 디렉터리에서 작업을 완료하라.\n'
+    + '커밋하지 마라. 끝나면 변경 요약과 테스트 결과를 보고하라.\n'
+    + `(지시 파일: ${file})\n\n----\n\n${body}`,
 
-  const authCheck = spawnSync('claude', ['auth', 'status'], {
-    encoding: 'utf8',
-    windowsHide: true,
-  });
-  if (authCheck.error || authCheck.status !== 0) {
-    const detail = authCheck.error?.message || String(authCheck.stderr || '').trim();
-    throw new Error(`Claude CLI 로그인 확인 실패: ${detail}`);
-  }
-
-  let auth;
-  try {
-    auth = JSON.parse(authCheck.stdout);
-  } catch {
-    throw new Error('Claude CLI 로그인 상태를 해석할 수 없습니다.');
-  }
-  if (!auth.loggedIn) {
-    throw new Error('Claude CLI에 로그인되어 있지 않습니다. `claude auth login`을 실행하세요.');
-  }
-
-  return String(versionCheck.stdout || '').trim();
-}
-
-function runClaudeTurn(prompt, sessionId, setActiveProcess, extraAddDirs = []) {
-  return new Promise((resolve, reject) => {
-    const args = [
-      '-p',
-      prompt,
-      '--output-format',
-      'json',
-      '--model',
-      CLAUDE_MODEL_ID,
-      '--permission-mode',
-      CLAUDE_PERMISSION_MODE,
-      '--safe-mode',
-      '--add-dir',
-      AGENT_CWD,
-    ];
-    for (const dir of extraAddDirs) {
-      if (dir && path.resolve(dir) !== path.resolve(AGENT_CWD)) {
-        args.push('--add-dir', path.resolve(dir));
-      }
-    }
-    if (sessionId) args.push('--resume', sessionId);
-
-    const child = spawn('claude', args, {
-      cwd: AGENT_CWD,
-      env: process.env,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    setActiveProcess(child);
-
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-
-    child.on('error', error => {
-      setActiveProcess(null);
-      reject(new Error(`Claude CLI 실행 실패: ${error.message}`));
-    });
-
-    child.on('close', code => {
-      setActiveProcess(null);
-      if (code !== 0) {
-        reject(new Error(stderr.trim() || `Claude CLI가 종료 코드 ${code}로 종료됐습니다.`));
+  slash: {
+    '/mode': async (ctx, argument) => {
+      if (!argument) {
+        ctx.info(`현재 권한 모드: ${ctx.session.permissionMode}`);
         return;
       }
-
-      let result;
-      try {
-        result = JSON.parse(stdout);
-      } catch {
-        reject(new Error(`Claude CLI JSON 응답을 해석할 수 없습니다.\n${stdout.trim()}`));
-        return;
-      }
-
-      if (result.is_error) {
-        reject(new Error(String(result.result || result.error || 'Claude CLI 응답 오류')));
-        return;
-      }
-      if (!result.session_id) {
-        reject(new Error('Claude CLI 응답에 session_id가 없습니다.'));
-        return;
-      }
-
-      resolve({
-        reply: String(result.result || '').trim(),
-        sessionId: result.session_id,
-      });
-    });
-  });
-}
-
-async function runOneShot(prompt, forceNew, extraAddDirs = []) {
-  const cliVersion = checkClaudeCli();
-  ensureLogFile();
-
-  let state = forceNew ? null : loadState();
-  if (state && state.sessionId) {
-    console.log(`기존 세션 재개: ${state.sessionId} (턴 ${state.turnCount}까지 진행됨)`);
-    appendDivider(`세션 재개 (sessionId=${state.sessionId}, cwd=${AGENT_CWD})`);
-  } else {
-    state = { sessionId: null, turnCount: 0 };
-    saveState(state);
-    appendDivider(`새 세션 시작 (cwd=${AGENT_CWD})`);
-    console.log('새 세션을 시작합니다.');
-  }
-
-  console.log(`Claude CLI: ${cliVersion}`);
-  console.log(`모델: ${CLAUDE_MODEL_ID}`);
-  console.log(`작업 디렉터리: ${AGENT_CWD}`);
-
-  let activeProcess = null;
-  state.turnCount += 1;
-  appendTurn(state.turnCount, 'user', prompt);
-  saveState(state);
-
-  const result = await runClaudeTurn(
-    prompt,
-    state.sessionId,
-    v => { activeProcess = v; },
-    extraAddDirs,
-  );
-  try { activeProcess?.kill(); } catch { /* ignore */ }
-  state.sessionId = result.sessionId;
-  saveState(state);
-  console.log(`Claude > ${result.reply}\n`);
-  appendTurn(state.turnCount, 'claude', result.reply);
-  return result;
-}
-
-async function main() {
-  const forceNew = process.argv.includes('--new');
-  const promptFile = resolvePromptFile();
-
-  if (promptFile) {
-    if (!fs.existsSync(promptFile)) {
-      throw new Error(`프롬프트 파일이 없습니다: ${promptFile}`);
-    }
-    const body = fs.readFileSync(promptFile, 'utf8').trim();
-    if (!body) throw new Error('프롬프트 파일이 비어 있습니다.');
-    // Windows 명령줄 길이 한도를 피하려고 본문은 파일로만 두고 짧은 지시만 -p 로 넘긴다.
-    // 로그에는 전문을 남긴다.
-    const shortPrompt =
-      `다음 지시 파일을 Read 도구로 처음부터 끝까지 읽은 뒤, 그 내용대로 현재 작업 디렉터리에서 구현을 완료하라.\n` +
-      `커밋하지 마라. 끝나면 변경 요약과 테스트 결과를 보고하라.\n` +
-      `지시 파일 경로: ${promptFile}`;
-    // 로그용으로는 전문을 남기고, CLI에는 짧은 프롬프트만 보낸다.
-    const cliVersion = checkClaudeCli();
-    ensureLogFile();
-    let state = forceNew ? null : loadState();
-    if (state && state.sessionId) {
-      console.log(`기존 세션 재개: ${state.sessionId} (턴 ${state.turnCount}까지 진행됨)`);
-      appendDivider(`세션 재개 (sessionId=${state.sessionId}, cwd=${AGENT_CWD})`);
-    } else {
-      state = { sessionId: null, turnCount: 0 };
-      saveState(state);
-      appendDivider(`새 세션 시작 (cwd=${AGENT_CWD})`);
-      console.log('새 세션을 시작합니다.');
-    }
-    console.log(`Claude CLI: ${cliVersion}`);
-    console.log(`모델: ${CLAUDE_MODEL_ID}`);
-    console.log(`작업 디렉터리: ${AGENT_CWD}`);
-    console.log(`프롬프트 파일: ${promptFile}`);
-
-    let activeProcess = null;
-    state.turnCount += 1;
-    appendTurn(state.turnCount, 'user', `${shortPrompt}\n\n----\n\n${body}`);
-    saveState(state);
-
-    const result = await runClaudeTurn(
-      shortPrompt,
-      state.sessionId,
-      v => { activeProcess = v; },
-      [path.dirname(promptFile)],
-    );
-    try { activeProcess?.kill(); } catch { /* ignore */ }
-    state.sessionId = result.sessionId;
-    saveState(state);
-    console.log(`Claude > ${result.reply}\n`);
-    appendTurn(state.turnCount, 'claude', result.reply);
-    return;
-  }
-
-  const cliVersion = checkClaudeCli();
-
-  ensureLogFile();
-
-  let state = forceNew ? null : loadState();
-  if (state && state.sessionId) {
-    console.log(`기존 세션 재개: ${state.sessionId} (턴 ${state.turnCount}까지 진행됨)`);
-    appendDivider(`세션 재개 (sessionId=${state.sessionId}, cwd=${AGENT_CWD})`);
-  } else {
-    state = { sessionId: null, turnCount: 0 };
-    saveState(state);
-    appendDivider(`새 세션 시작 (cwd=${AGENT_CWD})`);
-    console.log('새 세션을 시작합니다.');
-  }
-
-  console.log(`Claude CLI: ${cliVersion}`);
-  console.log(`모델: ${CLAUDE_MODEL_ID}`);
-  console.log(`작업 디렉터리: ${AGENT_CWD}`);
-  console.log('대화를 시작하세요. 종료하려면 /exit, 새 세션을 시작하려면 /new 를 입력하세요.');
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    prompt: '나 > ',
-  });
-
-  let activeProcess = null;
-  const setActiveProcess = value => { activeProcess = value; };
-
-  rl.on('SIGINT', () => {
-    console.log('\n중단 신호를 받아 세션을 종료합니다. 다음 실행 시 이어서 대화할 수 있습니다.');
-    try { activeProcess?.kill(); } catch {
-      // ignore
-    }
-    rl.close();
-  });
-
-  try {
-    rl.prompt();
-    for await (const raw of rl) {
-      const text = raw.trim();
-      if (!text) {
-        rl.prompt();
-        continue;
-      }
-
-      if (EXIT_COMMANDS.has(text)) {
-        console.log('대화를 종료합니다. 다음 실행 시 이어서 대화할 수 있습니다.');
-        break;
-      }
-
-      if (text === NEW_SESSION_COMMAND) {
-        try { activeProcess?.kill(); } catch {
-          // ignore
-        }
-        state = { sessionId: null, turnCount: 0 };
-        saveState(state);
-        appendDivider(`새 세션 시작 (cwd=${AGENT_CWD})`);
-        console.log('새 세션을 시작합니다.');
-        rl.prompt();
-        continue;
-      }
-
-      state.turnCount += 1;
-      appendTurn(state.turnCount, 'user', text);
-      saveState(state);
-
-      try {
-        const result = await runClaudeTurn(text, state.sessionId, setActiveProcess);
-        state.sessionId = result.sessionId;
-        saveState(state);
-        console.log(`Claude > ${result.reply}\n`);
-        appendTurn(state.turnCount, 'claude', result.reply);
-      } catch (error) {
-        const detail = error.message || String(error);
-        if (error.sessionId) state.sessionId = error.sessionId;
-        saveState(state);
-        console.error(`응답 실패: ${detail}`);
-        appendTurn(state.turnCount, 'claude', `[오류] ${detail}`);
-      }
-
-      rl.prompt();
-    }
-  } finally {
-    try { activeProcess?.kill(); } catch {
-      // ignore
-    }
-    rl.close();
-  }
-}
-
-main().catch(error => {
-  console.error('오류:', error.message || error);
-  process.exit(1);
+      assertPermissionMode(argument);
+      await ctx.session.setPermissionMode(argument);
+      ctx.opts.permissionMode = argument;
+      ctx.info(`권한 모드를 ${argument} 로 변경했습니다. (대화 맥락 유지)`);
+    },
+  },
 });

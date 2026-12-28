@@ -14,19 +14,19 @@ metadata:
 
 # Codex live-chat (coworks)
 
-Codex CLI `exec` / `exec resume`로 thread를 이어 붙이는 대화형 러너.
+Codex CLI `app-server`를 한 번 띄워 두고 thread를 이어 붙이는 대화형 러너. 응답은 스트리밍된다.
 
 ## When to use this skill
 
 - Codex와 CLI에서 이어서 대화할 때
 - ChatGPT 계정 로그인 기반 coworks 세션이 필요할 때
+- 다른 저장소를 `--cwd`로 지정해 읽게 하거나(`--sandbox workspace-write`면 수정까지) 한 턴만 실행할 때
 
 Claude/Cursor 러너나 trio가 필요하면 [coworks-live-chat](../coworks-live-chat/SKILL.md)를 연다.
 
 ## Resolve COWORKS_ROOT
 
-`codex-live-chat.js`가 있는 디렉터리. 상태·로그는 여기에 저장된다.
-(현재 스크립트는 Codex 자식 프로세스 cwd도 스크립트 폴더를 쓴다.)
+`codex-live-chat.js`가 있는 디렉터리. 상태·로그는 항상 여기, `--cwd`는 에이전트 작업 디렉터리만 변경(기본은 스크립트 폴더).
 
 ## Prerequisites
 
@@ -45,7 +45,12 @@ API 키가 아니라 ChatGPT 계정 로그인을 강제한다. 키를 다시 exp
 cd "$COWORKS_ROOT"
 node codex-live-chat.js         # 이전 thread 재개
 node codex-live-chat.js --new   # 새 세션
+node codex-live-chat.js --cwd /path/to/target-repo
+node codex-live-chat.js --cwd /path/to/target-repo --prompt-file prompts/task.md --sandbox workspace-write
+node codex-live-chat.js --raw --prompt "질문" > answer.md   # stdout은 응답만, 안내는 stderr
 ```
+
+그 밖의 옵션은 `node codex-live-chat.js --help`. 비대화형 실행이 실패하면 종료코드 1.
 
 선택 모델:
 
@@ -57,7 +62,9 @@ $env:CODEX_MODEL = '...'
 node codex-live-chat.js
 ```
 
-새 세션은 `--sandbox read-only`로 시작한다. resume 경로는 세션 ID로 `exec resume`한다.
+샌드박스 기본은 `read-only`다(`--sandbox` 또는 `CODEX_SANDBOX`로 변경). 승인 요청은 받지 않는다(`approvalPolicy=never`).
+이어붙이기는 세션 ID로 `thread/resume`한다. 예전 러너(`exec`)로 만든 세션도 이어진다.
+`app-server`는 사용자 `config.toml`(MCP 서버 포함)을 그대로 읽는다 — `exec`의 `--ignore-user-config`에 해당하는 옵션이 없다.
 
 ## Interactive commands
 
@@ -65,13 +72,15 @@ node codex-live-chat.js
 |---|---|
 | `/new` | thread 버리고 새로 시작 |
 | `/exit`, `/quit`, `종료` | 종료 · 세션 보존 |
-| `Ctrl+C` | 프로세스 트리 종료 · 세션 보존 |
+| `/model [id]` · `/effort [level\|off]` · `/sandbox [mode]` | 확인 / 변경 (대화 맥락 유지) |
+| `/file [path]` · `/info` · `/usage` · `/steps` · `/stream` · `/help` | 첨부 · 세션 정보 · 누적 토큰 · 표시 토글 |
+| `Ctrl+C` | 턴 진행 중이면 그 턴만 중단(`turn/interrupt`), 아니면 종료 · 세션 보존 |
 
 ## Artifacts
 
 | File | Purpose |
 |---|---|
-| `.codex-session.json` | `sessionId` (thread_id), `turnCount` |
+| `.codex-session.json` | `sessionId` (thread_id), `turnCount`, `model`, `effort`, `usage` |
 | `codex-live-chat.md` | 턴별 마크다운 로그 |
 
 커밋하지 말 것.

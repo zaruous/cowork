@@ -1,337 +1,89 @@
 'use strict';
 
-const fs = require('fs');
+/**
+ * codex-live-chat.js — Codex CLI 라이브 챗
+ *
+ * `codex app-server` 를 한 번 띄워 두고 JSON-RPC 로 턴을 계속 보낸다(codex-client.js 참고).
+ * 프로세스가 죽거나 샌드박스를 바꿀 때만 thread/resume 으로 다시 이어붙인다.
+ * 대화 루프·옵션·로그는 live-chat-core.js 가 맡는다.
+ *
+ * 세션 상태는 .codex-session.json, 대화 로그는 codex-live-chat.md (둘 다 이 스크립트 폴더).
+ * 인증은 ChatGPT 계정 로그인만 쓴다(CODEX_API_KEY · OPENAI_API_KEY 는 실행 환경에서 제거).
+ *
+ * 사용법:
+ *   node codex-live-chat.js
+ *   node codex-live-chat.js --new --cwd D:\git\my-repo
+ *   node codex-live-chat.js --raw --prompt "질문" > answer.md
+ *   node codex-live-chat.js --cwd D:\git\my-repo --prompt-file prompts/task.md --sandbox workspace-write
+ */
+
 const path = require('path');
-const readline = require('readline');
-const { spawn, spawnSync } = require('child_process');
+const { main } = require('./live-chat-core');
+const { CodexSession, checkCodexCli, SANDBOX_MODES } = require('./codex-client');
 
-const CODEX_MODEL_ID = String(process.env.CODEX_MODEL || '').trim();
-const STATE_PATH = path.join(__dirname, '.codex-session.json');
-const LOG_PATH = path.join(__dirname, 'codex-live-chat.md');
-const EXIT_COMMANDS = new Set(['/exit', '/quit', '종료']);
-const NEW_SESSION_COMMAND = '/new';
-
-function loadState() {
-  try {
-    const state = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
-    if (!state || typeof state !== 'object') return null;
-    return {
-      sessionId: typeof state.sessionId === 'string' ? state.sessionId : null,
-      turnCount: Number.isInteger(state.turnCount) ? state.turnCount : 0,
-    };
-  } catch {
-    return null;
+function assertSandbox(mode) {
+  if (!SANDBOX_MODES.has(mode)) {
+    throw new Error(`sandbox 는 ${[...SANDBOX_MODES].join(' | ')} 중 하나여야 합니다.`);
   }
 }
 
-function saveState(state) {
-  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
-}
+main({
+  name: 'Codex',
+  key: 'codex',
+  envPrefix: 'CODEX',
+  runner: __filename,
+  statePath: path.join(__dirname, '.codex-session.json'),
+  logPath: path.join(__dirname, 'codex-live-chat.md'),
 
-function appendLog(text) {
-  fs.appendFileSync(LOG_PATH, text, 'utf8');
-}
+  defaults: () => ({
+    extra: {
+      // 기본은 읽기 전용. 파일을 고치게 하려면 workspace-write.
+      sandbox: String(process.env.CODEX_SANDBOX || 'read-only').trim(),
+    },
+  }),
 
-function appendDivider(title) {
-  const stamp = new Date().toLocaleString('ko-KR');
-  appendLog(`\n---\n\n## ${title} (${stamp})\n\n`);
-}
+  options: {
+    '--sandbox': { value: true, apply: (opts, value) => { opts.sandbox = value.trim(); } },
+  },
+  helpOptions: [
+    '  --sandbox <mode>       read-only | workspace-write | danger-full-access',
+    '                         (기본 CODEX_SANDBOX, 없으면 read-only)',
+  ],
+  helpNotes: [
+    '환경변수: CODEX_MODEL, CODEX_EFFORT, CODEX_CHAT_CWD, CODEX_SANDBOX, CODEX_TIMEOUT(초)',
+    '',
+    '권한 안내: 승인 요청은 받지 않는다(approvalPolicy=never). 샌드박스가 허용하는 범위에서만',
+    '          실행되므로, 파일 수정이 필요하면 --sandbox workspace-write.',
+    '          --add-dir 는 Codex 에서는 쓰이지 않는다(작업 범위는 --cwd 와 --sandbox 로 정한다).',
+  ],
+  slashHelp: [
+    '  /sandbox [mode]      샌드박스 확인 / 변경 (프로세스 재기동, 대화 맥락 유지)',
+  ],
 
-function appendTurn(turnNo, role, text) {
-  const label = role === 'user' ? '**나**' : '**Codex**';
-  const time = new Date().toLocaleTimeString('ko-KR');
-  const quoted = String(text).split('\n').join('\n> ');
-  appendLog(`### 턴 ${turnNo} — ${label} (${time})\n\n> ${quoted}\n\n`);
-}
+  validate: opts => assertSandbox(opts.sandbox),
+  check: () => checkCodexCli(),
+  describe: opts => `sandbox ${opts.sandbox}`,
 
-function ensureLogFile() {
-  if (!fs.existsSync(LOG_PATH)) {
-    const model = CODEX_MODEL_ID || 'CLI 기본값';
-    appendLog(`# Codex 라이브 챗 기록\n\n- 모델: ${model}\n`);
-  }
-}
+  createSession: (opts, state, onWarning) => new CodexSession({
+    cwd: opts.cwd,
+    model: opts.model,
+    effort: opts.effort,
+    sandbox: opts.sandbox,
+    timeoutSec: opts.timeoutSec,
+    sessionId: state.sessionId,
+    onWarning,
+  }),
 
-function getCodexInvocation() {
-  if (process.platform === 'win32' && process.env.APPDATA) {
-    const scriptPath = path.join(
-      process.env.APPDATA,
-      'npm',
-      'node_modules',
-      '@openai',
-      'codex',
-      'bin',
-      'codex.js',
-    );
-    if (fs.existsSync(scriptPath)) {
-      return { command: process.execPath, prefixArgs: [scriptPath] };
-    }
-  }
-  return { command: 'codex', prefixArgs: [] };
-}
-
-function createCodexEnv() {
-  const env = { ...process.env };
-  delete env.CODEX_API_KEY;
-  delete env.OPENAI_API_KEY;
-  return env;
-}
-
-function runCodexSync(args) {
-  const invocation = getCodexInvocation();
-  return spawnSync(invocation.command, [...invocation.prefixArgs, ...args], {
-    encoding: 'utf8',
-    env: createCodexEnv(),
-    windowsHide: true,
-  });
-}
-
-function checkCodexCli() {
-  const versionCheck = runCodexSync(['--version']);
-  if (versionCheck.error) {
-    throw new Error(`Codex CLI를 실행할 수 없습니다: ${versionCheck.error.message}`);
-  }
-  if (versionCheck.status !== 0) {
-    throw new Error(`Codex CLI 확인 실패: ${String(versionCheck.stderr || '').trim()}`);
-  }
-
-  const loginCheck = runCodexSync(['login', 'status']);
-  const loginText = `${loginCheck.stdout || ''}\n${loginCheck.stderr || ''}`.trim();
-  const loggedIn = loginCheck.status === 0 && !/not logged in/i.test(loginText);
-  if (!loggedIn) {
-    throw new Error('Codex CLI에 ChatGPT 계정으로 로그인되어 있지 않습니다. `codex login`을 실행하세요.');
-  }
-
-  return {
-    version: String(versionCheck.stdout || '').trim(),
-    auth: 'ChatGPT 계정',
-  };
-}
-
-function parseJsonLines(stdout) {
-  const events = [];
-  for (const line of String(stdout).split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      events.push(JSON.parse(line));
-    } catch {
-      throw new Error(`Codex CLI JSONL 응답을 해석할 수 없습니다.\n${line}`);
-    }
-  }
-  return events;
-}
-
-function getEventError(event) {
-  if (!event) return '';
-  if (typeof event.message === 'string') return event.message;
-  if (typeof event.error === 'string') return event.error;
-  if (event.error && typeof event.error.message === 'string') return event.error.message;
-  return '';
-}
-
-function terminateProcessTree(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-
-  if (process.platform === 'win32' && child.pid) {
-    const killer = spawn('taskkill.exe', [
-      '/pid',
-      String(child.pid),
-      '/t',
-      '/f',
-    ], {
-      windowsHide: true,
-      stdio: 'ignore',
-    });
-    killer.on('error', () => {
-      try { child.kill(); } catch {
-        // ignore
-      }
-    });
-    return;
-  }
-
-  try { child.kill('SIGTERM'); } catch {
-    // ignore
-  }
-}
-
-function runCodexTurn(prompt, sessionId, setActiveProcess) {
-  return new Promise((resolve, reject) => {
-    const args = sessionId
-      ? [
-        'exec',
-        'resume',
-        sessionId,
-        '--json',
-        '--skip-git-repo-check',
-        '--ignore-user-config',
-        '--ignore-rules',
-      ]
-      : [
-        'exec',
-        '--json',
-        '--skip-git-repo-check',
-        '--sandbox',
-        'read-only',
-        '--ignore-user-config',
-        '--ignore-rules',
-        '--color',
-        'never',
-      ];
-    if (CODEX_MODEL_ID) args.push('--model', CODEX_MODEL_ID);
-    args.push('-');
-
-    const invocation = getCodexInvocation();
-    const child = spawn(invocation.command, [...invocation.prefixArgs, ...args], {
-      cwd: __dirname,
-      env: createCodexEnv(),
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    setActiveProcess(child);
-
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.stdin.on('error', error => {
-      if (error.code !== 'EPIPE') stderr += `\nstdin: ${error.message}`;
-    });
-    child.stdin.end(prompt, 'utf8');
-
-    child.on('error', error => {
-      setActiveProcess(null);
-      reject(new Error(`Codex CLI 실행 실패: ${error.message}`));
-    });
-
-    child.on('close', code => {
-      setActiveProcess(null);
-      let events;
-      try {
-        events = parseJsonLines(stdout);
-      } catch (error) {
-        reject(error);
+  slash: {
+    '/sandbox': async (ctx, argument) => {
+      if (!argument) {
+        ctx.info(`현재 sandbox: ${ctx.session.sandbox}`);
         return;
       }
-
-      const threadEvent = events.find(event => event.type === 'thread.started');
-      const agentMessages = events.filter(
-        event => event.type === 'item.completed'
-          && event.item?.type === 'agent_message'
-          && typeof event.item.text === 'string',
-      );
-      const failure = events.find(event => event.type === 'turn.failed' || event.type === 'error');
-
-      if (code !== 0 || failure) {
-        const detail = getEventError(failure) || stderr.trim() || `Codex CLI가 종료 코드 ${code}로 종료됐습니다.`;
-        reject(new Error(detail));
-        return;
-      }
-      if (!threadEvent?.thread_id) {
-        reject(new Error('Codex CLI 응답에 thread_id가 없습니다.'));
-        return;
-      }
-      if (!agentMessages.length) {
-        reject(new Error('Codex CLI가 최종 응답을 반환하지 않았습니다.'));
-        return;
-      }
-
-      resolve({
-        reply: agentMessages[agentMessages.length - 1].item.text.trim(),
-        sessionId: threadEvent.thread_id,
-      });
-    });
-  });
-}
-
-async function main() {
-  const forceNew = process.argv.includes('--new');
-  const cli = checkCodexCli();
-
-  ensureLogFile();
-
-  let state = forceNew ? null : loadState();
-  if (state && state.sessionId) {
-    console.log(`기존 세션 재개: ${state.sessionId} (턴 ${state.turnCount}까지 진행됨)`);
-    appendDivider(`세션 재개 (sessionId=${state.sessionId})`);
-  } else {
-    state = { sessionId: null, turnCount: 0 };
-    saveState(state);
-    appendDivider('새 세션 시작');
-    console.log('새 세션을 시작합니다.');
-  }
-
-  console.log(`Codex CLI: ${cli.version}`);
-  console.log(`인증: ${cli.auth}`);
-  console.log(`모델: ${CODEX_MODEL_ID || 'CLI 기본값'}`);
-  console.log('대화를 시작하세요. 종료하려면 /exit, 새 세션을 시작하려면 /new 를 입력하세요.');
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    prompt: '나 > ',
-  });
-
-  let activeProcess = null;
-  const setActiveProcess = value => { activeProcess = value; };
-
-  rl.on('SIGINT', () => {
-    console.log('\n중단 신호를 받아 세션을 종료합니다. 다음 실행 시 이어서 대화할 수 있습니다.');
-    terminateProcessTree(activeProcess);
-    rl.close();
-  });
-
-  try {
-    rl.prompt();
-    for await (const raw of rl) {
-      const text = raw.trim();
-      if (!text) {
-        rl.prompt();
-        continue;
-      }
-
-      if (EXIT_COMMANDS.has(text)) {
-        console.log('대화를 종료합니다. 다음 실행 시 이어서 대화할 수 있습니다.');
-        break;
-      }
-
-      if (text === NEW_SESSION_COMMAND) {
-        terminateProcessTree(activeProcess);
-        state = { sessionId: null, turnCount: 0 };
-        saveState(state);
-        appendDivider('새 세션 시작');
-        console.log('새 세션을 시작합니다.');
-        rl.prompt();
-        continue;
-      }
-
-      state.turnCount += 1;
-      appendTurn(state.turnCount, 'user', text);
-      saveState(state);
-
-      try {
-        const result = await runCodexTurn(text, state.sessionId, setActiveProcess);
-        state.sessionId = result.sessionId;
-        saveState(state);
-        console.log(`Codex > ${result.reply}\n`);
-        appendTurn(state.turnCount, 'codex', result.reply);
-      } catch (error) {
-        const detail = error.message || String(error);
-        saveState(state);
-        console.error(`응답 실패: ${detail}`);
-        appendTurn(state.turnCount, 'codex', `[오류] ${detail}`);
-      }
-
-      rl.prompt();
-    }
-  } finally {
-    terminateProcessTree(activeProcess);
-    rl.close();
-  }
-}
-
-main().catch(error => {
-  console.error('오류:', error.message || error);
-  process.exit(1);
+      assertSandbox(argument);
+      await ctx.session.setSandbox(argument);
+      ctx.opts.sandbox = argument;
+      ctx.info(`sandbox 를 ${argument} 로 변경했습니다. (대화 맥락 유지)`);
+    },
+  },
 });

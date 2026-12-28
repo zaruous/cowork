@@ -19,7 +19,13 @@
 | `CLAUDE_MODEL` | Claude | `sonnet` |
 | `CLAUDE_CHAT_CWD` | Claude agent cwd | script dir |
 | `CLAUDE_PERMISSION_MODE` | Claude | `dontAsk` |
+| `CLAUDE_CHAT_EFFORT` | Claude reasoning effort (not `CLAUDE_EFFORT` — Claude Code sets that itself) | model default |
+| `CLAUDE_TIMEOUT` | Claude per-turn limit (sec) | `600` |
 | `CODEX_MODEL` | Codex | CLI default |
+| `CODEX_EFFORT` | Codex reasoning effort | model default |
+| `CODEX_CHAT_CWD` | Codex agent cwd | script dir |
+| `CODEX_SANDBOX` | Codex sandbox (`read-only`/`workspace-write`/`danger-full-access`) | `read-only` |
+| `CODEX_TIMEOUT` | Codex per-turn limit (sec) | `600` |
 | `CURSOR_API_KEY` | Cursor / trio / scenario-review | (required) |
 | `CURSOR_CHAT_CWD` | Cursor agent cwd | script dir |
 | `OPENROUTER_API_KEY` | OpenRouter runner / trio seat | (required) |
@@ -51,12 +57,15 @@ node claude-live-chat.js
 # Claude — fresh session, work in another repo
 node claude-live-chat.js --new --cwd /path/to/target-repo
 
-# Claude — one-shot implement from prompt file (Windows cmd length safe)
-node claude-live-chat.js --cwd /path/to/target-repo --prompt-file prompts/task.md
+# Claude — one-shot implement from prompt file (body goes over stdin; acceptEdits lets it edit)
+node claude-live-chat.js --cwd /path/to/target-repo --prompt-file prompts/task.md --permission-mode acceptEdits
+node claude-live-chat.js --raw --prompt "..." > out.md               # stdout = answer only
 
-# Codex
+# Codex — resume / fresh / target repo / writable / pipe
 node codex-live-chat.js
-node codex-live-chat.js --new
+node codex-live-chat.js --new --cwd /path/to/target-repo            # read-only sandbox by default
+node codex-live-chat.js --cwd /path/to/target-repo --prompt-file prompts/task.md --sandbox workspace-write
+node codex-live-chat.js --raw --prompt "..." > out.md                # stdout = answer only
 
 # Cursor
 node cursor-live-chat.js --new --cwd /path/to/target-repo
