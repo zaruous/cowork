@@ -19,13 +19,17 @@ async function main() {
   }
   const prompt = fs.readFileSync(promptFile, 'utf8').trim();
 
+  // 모델은 CURSOR_MODEL 로 바꿀 수 있다. 기본 'auto' 는 한도가 소진되면
+  // [resource_exhausted] 로 20초쯤 뒤 실패하므로 그때는 composer-2.5 등을 지정한다.
+  // 사용 가능 목록은 잘못된 id 를 주면 에러 메시지에 전부 나온다.
+  const modelId = String(process.env.CURSOR_MODEL || 'auto').trim();
   const { Agent } = require('@cursor/sdk');
   const agent = await Agent.create({
     apiKey,
-    model: { id: 'auto' },
+    model: { id: modelId },
     local: { cwd, settingSources: [] },
   });
-  console.log(`[cursor] 세션 ${agent.agentId} 시작 — cwd=${cwd}`);
+  console.log(`[cursor] 세션 ${agent.agentId} 시작 — model=${modelId} cwd=${cwd}`);
 
   const started = Date.now();
   const run = await agent.send(prompt);
