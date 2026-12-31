@@ -35,6 +35,12 @@ openrouter-conversation-*.md
 agy-conversation-*.md
 trio-chat/logs/
 
+# 다른 프로젝트의 작업 지시·리뷰·실행 기록 (공개 금지)
+/prompts/
+/logs/
+/mcp-eval/
+/migration-decisions/
+
 # PDF 번역 파이프라인 (제3자 논문 원문·번역문 포함 — 공개 대상 아님)
 pdf-ko/
 
